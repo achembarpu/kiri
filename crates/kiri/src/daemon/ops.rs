@@ -510,6 +510,14 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
     system_df_with(engine, true)
 }
 
+fn measure_disk_usage(engine: &Engine, measure: impl FnOnce() -> Option<Vec<String>>) -> Option<DiskUsage> {
+    let generation = engine.volume_usage_generation();
+    let measured = measure()?;
+    let du = DiskUsage::parse(&measured);
+    engine.cache_volume_sizes(Some(generation), du.volumes.clone());
+    Some(du)
+}
+
 /// `system df`, booting a sleeping VM to measure it only when `wake` is set.
 /// Settings > Storage asks with `wake` off (`GET /kiri/disk-usage`), so opening
 /// it never starts the VM: asleep, layers count at their download size,
@@ -519,14 +527,11 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     let images = engine.store.images()?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
     let link = if wake { engine.vm().ok() } else { engine.awake_link() };
-    let measured = link.and_then(|vm| {
+    let du = measure_disk_usage(engine, || {
+        let vm = link?;
         let _awake = engine.hold_awake();
         vm.usage(std::time::Duration::from_secs(120))
     });
-    let du = measured.as_deref().map(DiskUsage::parse);
-    if let Some(d) = &du {
-        engine.cache_volume_sizes(None, d.volumes.clone());
-    }
     let cached_volumes = (!wake && du.is_none()).then(|| engine.volume_sizes_snapshot(VOLUME_SIZES_TTL));
     // With the uncompressed copy the native builder keeps of a pulled
     // layer, as Docker counts an image's unpacked snapshots in its size.
@@ -602,7 +607,7 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
                 Some(d) => d.volumes.get(&v.name).map_or(-1, |b| i64::try_from(*b).unwrap_or(i64::MAX)),
                 None => cached_volumes
                     .as_ref()
-                    .filter(|_| v.options.is_empty())
+                    .filter(|snap| v.options.is_empty() && !snap.dirty.contains(&v.name))
                     .and_then(|snap| snap.sizes.get(&v.name))
                     .map_or(-1, |&b| i64::try_from(b).unwrap_or(i64::MAX)),
             };
@@ -1737,6 +1742,37 @@ mod disk_usage_tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disk_usage_cannot_mark_a_modified_volume_clean() {
+        let root = std::env::temp_dir().join(format!("kiri-ops-df-race-{}", std::process::id()));
+        let engine = super::super::engine::boot_without_vm(&root);
+        engine.volume_ensure("data", serde_json::json!({}), false).unwrap();
+        engine.volume_ensure("unchanged", serde_json::json!({}), false).unwrap();
+        engine.cache_volume_sizes(None, std::collections::HashMap::from([("data".into(), 700), ("unchanged".into(), 25)]));
+
+        assert!(super::measure_disk_usage(&engine, || {
+            engine.mark_volumes_dirty([&"data".to_owned()]);
+            Some(vec!["v data 5".into(), "v unchanged 25".into()])
+        }).is_some());
+
+        let snapshot = engine.volume_sizes_snapshot(std::time::Duration::from_secs(30));
+        assert!(snapshot.dirty.contains("data"), "the completed scan must preserve the newer invalidation");
+        assert_eq!(snapshot.sizes.get("data"), Some(&700));
+        let df = super::system_df_with(&engine, false).unwrap();
+        let volumes = df["Volumes"].as_array().unwrap();
+        let size_for = |name| volumes.iter().find(|volume| volume["Name"] == name).unwrap()["UsageData"]["Size"].as_i64();
+        assert_eq!(size_for("data"), Some(-1), "the dirty cached size is unknown");
+        assert_eq!(size_for("unchanged"), Some(25));
+        assert!(!engine.is_awake());
+
+        assert!(super::measure_disk_usage(&engine, || Some(vec!["v data 750".into(), "v unchanged 25".into()])).is_some());
+        let refreshed = engine.volume_sizes_snapshot(std::time::Duration::from_secs(30));
+        assert!(refreshed.dirty.is_empty(), "a current measurement still refreshes the cache");
+        assert_eq!(refreshed.sizes.get("data"), Some(&750));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

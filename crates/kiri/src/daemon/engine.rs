@@ -5896,10 +5896,11 @@ impl Engine {
             return false;
         }
         let Some(vm) = self.link.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
+        let usage_generation = self.volume_usage_generation();
         if self.volume_list().iter().any(|v| v.options.is_empty())
             && let Some(lines) = vm.usage(Duration::from_secs(15))
         {
-            self.cache_volume_sizes(None, super::ops::parse_volume_usage(&lines));
+            self.cache_volume_sizes(Some(usage_generation), super::ops::parse_volume_usage(&lines));
         }
         self.sleeping.store(true, std::sync::atomic::Ordering::SeqCst);
         self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -6267,6 +6268,10 @@ impl Engine {
     /// The VM's link while it runs, without waking it.
     pub fn awake_link(&self) -> Option<Arc<VmLink>> {
         self.awake()
+    }
+
+    pub(super) fn volume_usage_generation(&self) -> u64 {
+        self.volume_sizes_cache.lock().unwrap_or_else(|e| e.into_inner()).generation
     }
 
     /// Snapshot of persisted + cached volume disk usage, TTL freshness, dirty

@@ -5876,23 +5876,29 @@ impl Engine {
                     continue;
                 }
             }
-            if engine.sleep_if_idle() {
+            if engine.sleep_if_idle(Some(idle)) {
                 crate::diag::info!("VM asleep: idle; the next request wakes it", idle_s = idle);
             }
         });
     }
 
+    fn can_sleep(&self, idle_timeout: Option<u64>) -> bool {
+        let st = self.lock();
+        if st.containers.values().any(|c| c.status == Status::Running) || self.awake_needed(&st) {
+            return false;
+        }
+        idle_timeout.is_none_or(|idle| {
+            !st.execs.values().any(|e| e.running)
+                && now_secs().saturating_sub(self.last_activity.load(std::sync::atomic::Ordering::Relaxed)) >= idle
+        })
+    }
+
     /// Powers the VM off if nothing runs in it. True if it went to sleep.
-    fn sleep_if_idle(&self) -> bool {
+    fn sleep_if_idle(&self, idle_timeout: Option<u64>) -> bool {
         let _waking = self.waking.lock().unwrap_or_else(|e| e.into_inner());
-        // Check under the lock: a request may have woken it.
-        let idle = {
-            let st = self.lock();
-            !st.containers.values().any(|c| c.status == Status::Running) && !self.awake_needed(&st)
-        };
         // Not `link.take().filter(..)`: that takes the VM first and drops it
         // when busy, which powers it off under whatever just started.
-        if !idle {
+        if !self.can_sleep(idle_timeout) {
             return false;
         }
         let Some(vm) = self.link.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return false };
@@ -5900,6 +5906,11 @@ impl Engine {
             && let Some(lines) = vm.usage(Duration::from_secs(15))
         {
             self.cache_volume_sizes(None, super::ops::parse_volume_usage(&lines));
+        }
+        // The guest usage query can take seconds. Honor work that arrived
+        // during the query and recheck the activity deadline before stopping.
+        if !self.can_sleep(idle_timeout) {
+            return false;
         }
         self.sleeping.store(true, std::sync::atomic::Ordering::SeqCst);
         self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -6126,7 +6137,7 @@ impl Engine {
         // Every container is stopped now: move the default bridge into the
         // configured pool so `kiri engine restart` and Stop -> Start apply it.
         self.lock_networks().refresh_default_bridge();
-        if self.sleep_if_idle() {
+        if self.sleep_if_idle(None) {
             #[cfg(target_os = "linux")]
             if crate::node::node_mode() {
                 crate::diag::info!("node agent stopped on request");
@@ -19955,6 +19966,36 @@ mod exit_log_tests {
     }
 
     #[test]
+    fn automatic_sleep_waits_for_a_running_exec() {
+        let (engine, container, root) = engine_with_container("idle-exec");
+        let config = ExecConfig {
+            console_size: None,
+            argv: vec!["true".into()],
+            env: Vec::new(),
+            cwd: "/".into(),
+            user: String::new(),
+            tty: false,
+            stdin: false,
+            privileged: false,
+            internal: false,
+            caps: None,
+            report: false,
+        };
+        let exec = engine.exec_create(&container, config).unwrap();
+        {
+            let mut st = engine.lock();
+            st.containers.get_mut(&container).unwrap().status = Status::Exited;
+            st.execs.get_mut(&exec).unwrap().running = true;
+        }
+        engine.last_activity.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!engine.can_sleep(Some(60)));
+        engine.lock().execs.get_mut(&exec).unwrap().end_with_vm();
+        assert!(engine.can_sleep(Some(60)));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn kernel_oom_logs_memory_readings_relieves_balloon_and_clears_stopping_op() {
         let (engine, id, dir) = engine_with_container("oom");
         let ceiling = engine.ceiling();
@@ -20092,6 +20133,31 @@ mod awake_hold_tests {
 
     fn quiet_for(engine: &Engine) -> u64 {
         now_secs().saturating_sub(engine.last_activity.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn automatic_sleep_rechecks_activity_before_shutting_down() {
+        let root = std::env::temp_dir().join(format!("kiri-idle-recheck-{}", random_hex(8)));
+        let engine = boot_without_vm(&root);
+        let waking = engine.waking.lock().unwrap();
+        let idle = Some(60);
+
+        engine.last_activity.store(0, Ordering::Relaxed);
+        assert!(engine.can_sleep(idle));
+        engine.touch();
+        assert!(!engine.can_sleep(idle));
+        assert!(engine.can_sleep(None), "a manual stop ignores the activity clock");
+
+        let hold = engine.hold_awake();
+        engine.last_activity.store(0, Ordering::Relaxed);
+        assert!(!engine.can_sleep(idle), "a long operation still holds the guest");
+        drop(hold);
+        assert!(!engine.can_sleep(idle), "the end of the operation also counts as activity");
+        engine.last_activity.store(0, Ordering::Relaxed);
+        assert!(engine.can_sleep(idle));
+        drop(waking);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A native build holds the VM awake from its request to its answer,

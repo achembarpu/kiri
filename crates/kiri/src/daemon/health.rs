@@ -4,7 +4,8 @@
 //! The engine runs the probes; this module holds the rules.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -226,6 +227,15 @@ pub fn cap_output(out: &[u8]) -> String {
     s
 }
 
+pub(super) fn recv_until<T>(rx: &Receiver<T>, deadline: Instant) -> Result<T, RecvTimeoutError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    // recv_timeout(Duration::ZERO) still returns a queued message.
+    if remaining.is_zero() {
+        return Err(RecvTimeoutError::Timeout);
+    }
+    rx.recv_timeout(remaining)
+}
+
 /// Go's `time.Duration` text, which Docker's timeout message uses: `30s`,
 /// `1m30s`, `1.5s`, `500ms`.
 pub fn go_duration(d: Duration) -> String {
@@ -275,6 +285,16 @@ mod tests {
 
     fn probe(code: i64) -> Probe {
         Probe { start: String::new(), end: String::new(), exit_code: code, output: String::new() }
+    }
+
+    #[test]
+    fn healthcheck_output_cannot_extend_the_deadline() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send("before the deadline").unwrap();
+        tx.send("still queued after the deadline").unwrap();
+        assert_eq!(recv_until(&rx, Instant::now() + Duration::from_secs(5)), Ok("before the deadline"));
+        assert_eq!(recv_until(&rx, Instant::now()), Err(RecvTimeoutError::Timeout));
+        assert_eq!(rx.try_recv(), Ok("still queued after the deadline"));
     }
 
     #[test]

@@ -14513,7 +14513,7 @@ impl Engine {
     /// (the container's user and working directory, no terminal). Returns
     /// the exit code (-1 when it could not run or timed out) and output.
     fn probe(&self, id: &str, argv: Vec<String>, cwd: String, user: String, timeout: Duration) -> (i64, String) {
-        use super::health::{OUTPUT_LIMIT, cap_output, go_duration};
+        use super::health::{OUTPUT_LIMIT, cap_output, go_duration, recv_until};
         let config = ExecConfig { console_size: None, argv, env: Vec::new(), cwd, user, tty: false, stdin: false, privileged: false, internal: false, caps: None, report: false };
         let exec_id = match self.exec_create(id, config) {
             Ok(e) => e,
@@ -14530,7 +14530,7 @@ impl Engine {
         let mut out = Vec::new();
         let mut timed_out = false;
         loop {
-            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            match recv_until(&rx, deadline) {
                 Ok((_, data)) => {
                     // One byte past the limit is enough to know it was cut.
                     let room = (OUTPUT_LIMIT + 1).saturating_sub(out.len());
@@ -14549,7 +14549,7 @@ impl Engine {
                 let _ = vm.kill(&exec_id, libc::SIGKILL as u32);
             }
             let until = std::time::Instant::now() + Duration::from_secs(5);
-            while rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok() {}
+            while recv_until(&rx, until).is_ok() {}
         }
         let code = self.with_exec(&exec_id, |e| e.exit_code).ok().flatten();
         self.lock().execs.remove(&exec_id);
